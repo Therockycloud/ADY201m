@@ -1,1 +1,52 @@
-__pycache__
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (large files - regenerate with pipeline)
+data/topcv.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb.zip
+
+# Temporary
+/tmp/
+*.log
+
+# Docker (removed)
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Course details (internal)
+course_details.md
+
+# Old plan
+plan.txt
+
+# Generated files (keep figures in git)
+# notebooks/figures/ is committed
+
+# Misc
+.github/copilot-instructions.md

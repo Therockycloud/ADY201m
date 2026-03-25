@@ -1,0 +1,6 @@
+# SQLite database files
+*.db
+
+# Journaling files
+*.db-shm
+*.db-wal

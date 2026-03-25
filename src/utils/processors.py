@@ -1,302 +1,167 @@
-from typing import override
+"""
+Web scraper for TopCV.vn job listings.
 
+This module provides functions to collect IT job data from TopCV,
+Vietnam's leading job recruitment platform. It uses BeautifulSoup
+for HTML parsing and supports configurable request parameters.
+
+Author: Phạm Hoàng Hải, Phạm Tiến Đạt
+Course: ADY201m - FPT University
+"""
+
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
 from bs4 import BeautifulSoup
-from bs4.element import Tag
-from datetime import date, datetime, timedelta
-from time import sleep
 
-from utils.send_requests import send_request
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+BASE_URL = "https://www.topcv.vn"
+LIST_URL = f"{BASE_URL}/viec-lam"
+RAWDATA_DIR = (Path(__file__).resolve().parent.parent / "rawdata").resolve()
+RAWDATA_FILE = RAWDATA_DIR / "jobs.json"
 
-USD_TO_VND = 24000
+MAX_JOBS = int(os.getenv("MAX_JOBS", "0"))          # 0 = unlimited
+PAUSE = float(os.getenv("PAUSE_BETWEEN_JOBS", "1.5"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
-#################################################
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 
 
-class PageProcessor():
+def send_request(url: str, retries: int = 3, timeout: int = 15) -> str:
+    """Send an HTTP GET request with retry logic.
+
+    Args:
+        url: Target URL.
+        retries: Number of retry attempts on failure.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Raw HTML text of the response.
+
+    Raises:
+        requests.HTTPError: If all retries are exhausted.
     """
-    Processor class for job listing pages.
-    """
-    def generate_page_urls(self, 
-        url: str, 
-        recursive: bool = False
-    ):
-        """
-        Generate job detail page URLs to JobProcessor and its derived classes.
-
-        Arguments:
-            url [str]: Processed URL.
-            recursive [bool]: Enable processing pages recursively.
-
-        Yields:
-            job_url [str]: URL for job detail pages.
-
-        Usage: 
-            detail_url_gen = PageProcessor().get_job_detail_urls(
-                <job_listing_url>,
-                ...
-            )
-            for job_url in detail_url_gen:
-                do something 
-        """
-        # Send requests and parse job details page and gather job data
-        print("Scraping job URLs at", url)
-        response = send_request("get", url)
-        soup = BeautifulSoup(response.content, "html.parser")
-        jobs_in_page = soup.find_all("div", "job-item-2")
-        for job in jobs_in_page:
-            job_url = job.find("a", target = "_blank")["href"]
-            yield job_url
-
-        # Process next page if found
-        next_page_url = soup.find("a", rel = "next")["href"]
-        if next_page_url and recursive:
-            print("Page finished. Moving on to next page.")
-            for job_url in self.generate_page_urls(next_page_url, recursive):
-                yield job_url
-        print("Page finished. Crawl ended.")
-
-
-#################################################
-
-
-class JobProcessor():
-    """
-    Base class for processors of job details page from given URL. 
-    Main entrypoint for job page processing applications. 
-    Can handle different site templates.
-    """
-    def process_job(self, url: str, pause_between_jobs: int = 3):
-        """
-        Parse URL to find job detail page template based on first-level subdirectory
-
-        Arguments:
-            url [str]: URL of job detail page.
-            pause_between_jobs [int]: Seconds between each request 
-                to get job detail page.
-
-        Returns:
-            job_item [dict]: Processed data.
-        
-        Usage: To scrape a job detail page onto job_item:
-            job_item = Processor().process_job(<job_detail_url>)
-        """
-        print("Scraping job info at", url)
-
-        # Parse URL and get keyword
-        keyword = url.strip("https://www.").split("/")[1]
-        keyword_map = {
-            "viec-lam": _NormalJobProcessor(),
-            "brand": _BrandJobProcessor()
-        }
-
-        # Instantiate suitable processor based on URL keyword
+    for attempt in range(1, retries + 1):
         try:
-            processor = keyword_map[keyword]
-        except KeyError:
-            raise ValueError("Strange URL syntax detected. \
-Wrong URL input or parsing for this page has not been implemented.")
-        
-        # Process job based on newly assigned processor
-        sleep(pause_between_jobs)
-        return processor.process_job(url)
+            response = requests.get(url, headers=HEADERS, timeout=timeout)
+            response.raise_for_status()
+            logger.debug("GET %s -> %s", url, response.status_code)
+            return response.text
+        except requests.RequestException as exc:
+            logger.warning("Attempt %d/%d failed for %s: %s", attempt, retries, url, exc)
+            if attempt < retries:
+                time.sleep(2 ** attempt)  # exponential back-off
+            else:
+                raise
 
 
-    def _process_salary(self, salary_tag: Tag):
-        """
-        Parse salary tag into integer salary range (in million VND).
-        Detects USD and convert to million VND.
-        """
-        salary_str = salary_tag.text.strip("\n")
+# ---------------------------------------------------------------------------
+# Parsing & Collection
+# ---------------------------------------------------------------------------
+def parse_job_card(card, base_url: str = BASE_URL) -> dict:
+    """Extract job information from a single HTML job card element.
 
-        if salary_str == "Thoả thuận":      # Default string for no salary info
-            min, max = (None, None)
-        else:
-            # Remove , thousand separators
-            salary_arr = list(map(lambda x: x.replace(",", ""), salary_str.split(" ")))
-            if salary_arr[1] == "-":        # Normal range (<min> - <max> <unit>)
-                min, max = map(int, (salary_arr[0], salary_arr[2]))
-            elif salary_arr[0] == "Trên":   # Min only (Trên <min> <unit>)
-                min, max = int(salary_arr[1]), None
-            elif salary_arr[0] == "Tới":    # Max only (Tới <max> <unit>)
-                min, max = None, int(salary_arr[1])
-        
-            # Convert USD to million VND
-            if salary_arr[-1] == "USD":
-                min, max = map(
-                    lambda x: int(x) * USD_TO_VND / 10**6 if x != None else None,
-                    (min, max)
-                )
+    Args:
+        card: BeautifulSoup element representing one job card.
+        base_url: Base URL for constructing absolute links.
 
-        return min, max
-    
-    def _process_xp(self, xp_tag: Tag):
-        # Returns min & max required experience (years)
-        xp_str = xp_tag.text.strip("\n")
-        xp_arr = xp_str.split(" ")
-
-        if xp_str == "Không yêu cầu kinh nghiệm":
-            min, max = 0, 0
-        elif xp_arr[0].isnumeric(): # <xp> năm
-            min, max = map(int, (xp_arr[0], xp_arr[0]))
-        elif xp_arr[1].isnumeric(): # Trên/Dưới <xp> năm
-            if xp_arr[0] == "Trên":
-                min, max = int(xp_arr[1]), None
-            if xp_arr[0] == "Dưới":
-                min, max = None, int(xp_arr[1])
-        else:
-            min, max = None, None
-        
-        return min, max
-
-
-class _NormalJobProcessor(JobProcessor):
+    Returns:
+        Dictionary with keys: title, company, location, salary, url.
     """
-    Used for processing job detail pages with ./viec-lam/... subdirectories
+    title_tag = card.select_one("h3 a[href]")
+    company_tag = card.select_one("span.company-name")
+    location_tag = card.select_one("span.address")
+    salary_tag = card.select_one("span.salary")
+
+    link = ""
+    if title_tag and title_tag.get("href"):
+        link = urljoin(base_url, title_tag["href"].split("?")[0])
+
+    return {
+        "title": title_tag.get_text(strip=True) if title_tag else "",
+        "company": company_tag.get_text(strip=True) if company_tag else "",
+        "location": location_tag.get_text(strip=True) if location_tag else "",
+        "salary": salary_tag.get_text(strip=True) if salary_tag else "",
+        "url": link,
+    }
+
+
+def collect_jobs(url: str = LIST_URL) -> list[dict]:
+    """Scrape the TopCV job listing page and return structured data.
+
+    Args:
+        url: URL of the job listing page.
+
+    Returns:
+        List of job dictionaries.
     """
-    @override
-    def process_job(self, url: str):
-        # Send request, instantiate BS object and define necessary tags
-        response = send_request("get", url)
-        soup = BeautifulSoup(response.content, "html.parser")
-        detail_tags = soup.find_all("div", 
-            class_ = "job-detail__info--section-content-value"
-        )   # [salary_tag, city_tag, yrs_of_exp_tag]
-        
-        title_tag = soup.find("h1", class_ = "job-detail__info--title")
-        company_tag = soup \
-            .find("h2", class_ = "company-name-label").find("a")
-        salary_tag = detail_tags[0]
-        xp_tag = detail_tags[2]
-        city_tag = detail_tags[1]
-        due_tag = soup.find("div", class_ = "job-detail__info--deadline")
-        jd_tag = soup.find("div", class_ = "job-description__item--content")
+    logger.info("Fetching job listings from %s", url)
+    html = send_request(url)
+    soup = BeautifulSoup(html, "html.parser")
+    cards = soup.select("div.job-item-2")
+    logger.info("Found %d job cards on page", len(cards))
 
-        # Process field values
-        job_id = int(url.split("/")[-1].split(".")[0])
-        job_title = title_tag.text.strip("\n")
-        company = company_tag.text.strip("\n")
-        salary_min, salary_max = self._process_salary(salary_tag)
-        yrs_of_exp_min, yrs_of_exp_max = self._process_xp(xp_tag)
-        job_city = city_tag.text.strip("\n")
-        date_str = due_tag.text.split(" ")[-1].strip("\n")
-        due_date = datetime.strptime(date_str, "%d/%m/%Y")
-        jd = jd_tag.text.strip("\n")
+    jobs: list[dict] = []
+    for i, card in enumerate(cards):
+        if MAX_JOBS and i >= MAX_JOBS:
+            logger.info("Reached MAX_JOBS=%d, stopping.", MAX_JOBS)
+            break
+        job = parse_job_card(card)
+        jobs.append(job)
+        if PAUSE and i < len(cards) - 1:
+            time.sleep(PAUSE)
 
-        return {
-            "job_id": job_id,
-            "job_title": job_title,
-            "company": company,
-            "salary_min": salary_min,
-            "salary_max": salary_max,
-            "yrs_of_exp_min": yrs_of_exp_min,
-            "yrs_of_exp_max": yrs_of_exp_max,
-            "job_city": job_city,
-            "due_date": due_date,
-            "jd": jd
-        }
+    logger.info("Collected %d jobs total", len(jobs))
+    return jobs
 
 
-class _BrandJobProcessor(JobProcessor):
+# ---------------------------------------------------------------------------
+# Raw data persistence
+# ---------------------------------------------------------------------------
+def save_rawdata(jobs: list[dict]) -> Path:
+    """Save raw scraped data to a JSON file for reproducibility.
+
+    Args:
+        jobs: List of job dictionaries.
+
+    Returns:
+        Path to the saved JSON file.
     """
-    Used for processing job detail pages with ./brand/... subdirectories.
-    - Template for diamond companies
-    - Premium template
+    RAWDATA_DIR.mkdir(parents=True, exist_ok=True)
+    with RAWDATA_FILE.open("w", encoding="utf-8") as f:
+        json.dump(jobs, f, ensure_ascii=False, indent=2)
+    logger.info("Raw data saved to %s (%d records)", RAWDATA_FILE, len(jobs))
+    return RAWDATA_FILE
 
-    Note: There are multiple templates for this subdirectory. Therefore, the class
-    recognize template based on some tags and parse data based on it.  
-    """
-    @override
-    def process_job(self, url: str):
-        # Send request, instantiate BS object
-        response = send_request("get", url)
-        soup = BeautifulSoup(response.content, "html.parser")
-        
-        # Recognize template and select appropriate strategy
-        if soup.find("div", id = "premium-job"):
-            job_item = self._process_job_premium(soup, url)
-        else:
-            job_item = self._process_job_diamond(soup, url)
-        return job_item
 
-    def _process_job_diamond(self, soup: BeautifulSoup, url: str):
-        # Define necessary tags
-        box_infos = soup.find_all("div", class_ = "box-info", limit = 2)
-        item_tags = box_infos[0] \
-            .find("div", class_ = "box-main") \
-            .find_all("div", class_ = "box-item")
-        
-        title_tag = soup \
-            .find("div", class_ = "box-header") \
-            .find("h2", class_ = "title")
-        company_tag = soup.find("div", class_ = "footer-info-company-name")
-        salary_tag = item_tags[0].find("span")
-        xp_tag = item_tags[-1].find("span")
-        city_tag = soup \
-            .find("div", class_ = "box-address") \
-            .find("div") # Type 1 syntax
-        due_tag = soup.find("span", class_ = "deadline").find("strong")
-        jd_tag = box_infos[1].find("div", class_ = "content-tab")
-
-        # Get job detail values
-        job_id = int(url.split("/")[-1].split(".")[0].split("-")[-1][1:])
-        job_title = title_tag.text.strip("\n")
-        company = company_tag.text.strip("\n")
-        salary_min, salary_max = self._process_salary(salary_tag)
-        yrs_of_exp_min, yrs_of_exp_max = self._process_xp(xp_tag)
-        job_city = city_tag.text[2:(city_tag.text.index(":") - 1)]
-        days_remaining = int(due_tag.text)
-        due_date = (date.today() + timedelta(days = days_remaining))
-        jd = jd_tag.text.strip("\n")
-        
-        return {
-            "job_id": job_id,
-            "job_title": job_title,
-            "company": company,
-            "salary_min": salary_min,
-            "salary_max": salary_max,
-            "yrs_of_exp_min": yrs_of_exp_min,
-            "yrs_of_exp_max": yrs_of_exp_max,
-            "job_city": job_city,
-            "due_date": due_date,
-            "jd": jd
-        }
-
-    def _process_job_premium(self, soup: BeautifulSoup, url: str):
-        # Define necessary tags
-        detail_tags = soup.find_all(
-            "div", 
-            class_ = "basic-information-item__data--value"
-        )
-
-        title_tag = soup.find("h2", "premium-job-basic-information__content--title")
-        company_tag = soup.find("h1", "company-content__title--name")
-        salary_tag = detail_tags[0]
-        xp_tag = detail_tags[-1]
-        city_tag = detail_tags[1]
-        due_tag = soup.find_all("div", class_ = "general-information-data__value")[-1]
-        jd_tag = soup.find("div", class_ = "premium-job-description__box--content")
-
-        # Get job detail values
-        job_id = int(url.split("/")[-1].split(".")[0].split("-")[-1][1:])
-        job_title = title_tag.text.strip("\n")
-        company = company_tag.text.strip("\n")
-        salary_min, salary_max = self._process_salary(salary_tag)
-        yrs_of_exp_min, yrs_of_exp_max = self._process_xp(xp_tag)
-        job_city = city_tag.text.strip("\n")
-        date_str = due_tag.text.split(" ")[-1].strip("\n")
-        due_date = datetime.strptime(date_str, "%d/%m/%Y")
-        jd = jd_tag.text.strip("\n")
-        
-        return {
-            "job_id": job_id,
-            "job_title": job_title,
-            "company": company,
-            "salary_min": salary_min,
-            "salary_max": salary_max,
-            "yrs_of_exp_min": yrs_of_exp_min,
-            "yrs_of_exp_max": yrs_of_exp_max,
-            "job_city": job_city,
-            "due_date": due_date,
-            "jd": jd
-        }
-    
+# ---------------------------------------------------------------------------
+# Standalone usage
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    jobs = collect_jobs()
+    save_rawdata(jobs)
+    for job in jobs:
+        print(f"{job['title']} | {job['company']} | {job['salary']}")

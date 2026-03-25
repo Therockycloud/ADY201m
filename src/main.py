@@ -1,54 +1,69 @@
-from utils.processors import PageProcessor, JobProcessor
-from psycopg2 import sql
-import psycopg2 as pg
+"""
+TopCV Job Scraper — main entry point.
+
+Orchestrates the data collection pipeline:
+  1. Scrape job listings from TopCV.vn
+  2. Save raw JSON for reproducibility
+  3. Persist structured records into a local SQLite database
+
+Usage:
+    python main.py
+
+Environment variables (optional):
+    MAX_JOBS             Max jobs to scrape (0 = all, default 0)
+    PAUSE_BETWEEN_JOBS   Delay in seconds between requests (default 1.5)
+    LOG_LEVEL            Logging level (default INFO)
+    SQLITE_DB_PATH       Path to SQLite database file
+
+Author: Phạm Hoàng Hải, Phạm Tiến Đạt
+Course: ADY201m - FPT University
+"""
+
+import logging
+import sqlite3
+import sys
+
+from utils.database import DB_FILE, count_jobs, create_table, save_jobs
+from utils.processors import collect_jobs, save_rawdata
+
+logger = logging.getLogger(__name__)
 
 
-def main():
-    # Process pages recursively from first page
-    job_listing_url = "https://www.topcv.vn/viec-lam-it?sort=up_top"
-    detail_urls = PageProcessor().generate_page_urls(job_listing_url, recursive = True)
-    
+def main() -> None:
+    """Run the full scraping pipeline."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    logger.info("=== TopCV Scraper started ===")
+
+    # Step 1: Collect
     try:
-        # Connect to PostgreSQL database
-        conn = pg.connect(
-            dbname = "topcv", 
-            user = "postgres", 
-            password = "postgres", 
-            host = "db",
-            port = 5432
-        )
-        cur = conn.cursor()
-        conn.autocommit = True
+        jobs = collect_jobs()
+    except Exception as exc:
+        logger.error("Failed to collect jobs: %s", exc)
+        sys.exit(1)
 
-        # Crawl each job detail page into PostgreSQL DB
-        job_processor = JobProcessor()
-        for job_url in detail_urls:
-            # Crawl each job page data into job_item
-            job_item = job_processor.process_job(job_url, pause_between_jobs = 3)
+    if not jobs:
+        logger.warning("No jobs collected. Exiting.")
+        return
 
-            # Insert crawled record into PostgreSQL DB
-            q = sql.SQL("""
-                INSERT INTO jobs ({}) VALUES ({})
-                ON CONFLICT (job_id) DO UPDATE SET ({}) = ({});
-            """).format(
-                sql.SQL(", ").join(map(sql.Identifier, job_item.keys())),
-                sql.SQL(", ").join(map(sql.Placeholder, job_item.keys())),
-                sql.SQL(", ").join(map(sql.Identifier, list(job_item.keys())[1:])),
-                sql.SQL(", ").join(map(
-                    sql.Identifier,
-                    ["excluded" for _ in range(len(job_item) - 1)], 
-                    list(job_item.keys())[1:]
-                ))
-            ).as_string(conn)
-            cur.execute(q, job_item)
-    except pg.errors.Error as e:
-        print(e)
-    except Exception as e:
-        print(e)
-    finally:
-        cur.close()
-        conn.close()
-    
+    logger.info("Collected %d jobs from TopCV.", len(jobs))
+
+    # Step 2: Save raw data
+    save_rawdata(jobs)
+
+    # Step 3: Persist to SQLite
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_FILE) as conn:
+        create_table(conn)
+        save_jobs(conn, jobs)
+        total = count_jobs(conn)
+
+    logger.info("Database now contains %d job(s). Path: %s", total, DB_FILE)
+    logger.info("=== TopCV Scraper finished ===")
+
 
 if __name__ == "__main__":
     main()
